@@ -213,7 +213,7 @@ public class WifiSettingsConfigStore {
      * Whether the D2D is allowed or not when infra sta is disabled.
      */
     public static final Key<Boolean> D2D_ALLOWED_WHEN_INFRA_STA_DISABLED =
-            new Key<>("d2d_allowed_when_infra_sta_disabled", false);
+            new Key<>("d2d_allowed_when_infra_sta_disabled", true);
 
     // List of all keys which require to backup and restore.
     private static final List<Key> sBackupRestoreKeys = List.of(

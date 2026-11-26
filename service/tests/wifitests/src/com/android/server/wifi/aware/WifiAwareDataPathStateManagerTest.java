@@ -27,6 +27,7 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
@@ -43,6 +44,7 @@ import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.reset;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
@@ -96,6 +98,7 @@ import com.android.dx.mockito.inline.extended.ExtendedMockito;
 import com.android.dx.mockito.inline.extended.StaticInOrder;
 import com.android.dx.mockito.inline.extended.StaticMockitoSession;
 import com.android.modules.utils.build.SdkLevel;
+import com.android.net.module.util.netlink.NetlinkConstants;
 import com.android.net.module.util.netlink.NetlinkUtils;
 import com.android.server.wifi.Clock;
 import com.android.server.wifi.DeviceConfigFacade;
@@ -127,12 +130,15 @@ import org.mockito.MockitoAnnotations;
 import org.mockito.Spy;
 import org.mockito.quality.Strictness;
 
+import java.lang.reflect.Field;
+import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 
@@ -2566,6 +2572,364 @@ public class WifiAwareDataPathStateManagerTest extends WifiBaseTest {
     public void testAcceptAnyResponderWithMultipleInitiatorRequestWithTimeOutAtFollowingRequest()
             throws Exception {
         testDataPathAcceptsAnyResponderWithMultipleInitiator(false, true, false);
+    }
+
+    private static final byte ACCEPT_ANY_PUB_SUB_ID = 61;
+    private static final byte[] ACCEPT_ANY_PEER_DISCOVERY_MAC =
+            HexEncoding.decode("000102030405".toCharArray(), false);
+    private static final byte[] ACCEPT_ANY_PEER_DATA_PATH_MAC_1 =
+            HexEncoding.decode("0A0B0C0D0E0F".toCharArray(), false);
+    private static final byte[] ACCEPT_ANY_PEER_DATA_PATH_MAC_2 =
+            HexEncoding.decode("0A0B0C0D0E1F".toCharArray(), false);
+
+    /** State shared by the accept-any consecutive-NDP tests (b/565550810). */
+    private static class AcceptAnyTestContext {
+        DataPathEndPointInfo mRes;
+        NetworkRequest mNr;
+        WifiAwareNetworkAgent mAgent1;
+        InOrder mInOrder;
+        ArgumentCaptor<Short> mTransactionId;
+        ArgumentCaptor<WifiAwareNetworkAgent> mAgentCaptor;
+    }
+
+    /**
+     * Answer the enableAndConfigure() issued by WifiAwareStateManager after every NDP-count change
+     * (confirm with accept=true, or end). Without this the command queue blocks later commands.
+     */
+    private void answerNdpCountReconfig(InOrder inOrder, ArgumentCaptor<Short> transactionId) {
+        mMockLooper.dispatchAll();
+        inOrder.verify(mMockNative).enableAndConfigure(transactionId.capture(), any(),
+                eq(false), eq(false), eq(true), eq(false), eq(false), eq(false), anyInt(), anyInt());
+        mDut.onConfigSuccessResponse(transactionId.getValue());
+        mMockLooper.dispatchAll();
+    }
+
+    /** NDP request -> respond -> confirm on the accept-any request (+ config handshake). */
+    private void acceptAnyNdpUp(InOrder inOrder, ArgumentCaptor<Short> transactionId,
+            byte pubSubId, byte[] peerDiscoveryMac, int ndpId, byte[] peerDataPathMac) {
+        acceptAnyNdpRequestAndRespond(inOrder, transactionId, pubSubId, peerDiscoveryMac, ndpId);
+        mDut.onDataPathConfirmNotification(ndpId, peerDataPathMac, true, 0, null, null);
+        answerNdpCountReconfig(inOrder, transactionId);
+    }
+
+    /** NDP request -> respond on the accept-any request (NDP left in WAIT_FOR_CONFIRM). */
+    private void acceptAnyNdpRequestAndRespond(InOrder inOrder,
+            ArgumentCaptor<Short> transactionId, byte pubSubId, byte[] peerDiscoveryMac,
+            int ndpId) {
+        mDut.onDataPathRequestNotification(pubSubId, peerDiscoveryMac, ndpId, null);
+        mMockLooper.dispatchAll();
+        inOrder.verify(mMockNative).respondToDataPathRequest(transactionId.capture(), eq(true),
+                eq(ndpId), eq(sAwareInterfacePrefix + "0"), any(), eq(false), any(), any(),
+                eq(pubSubId), eq(false));
+        mDut.onRespondToDataPathSetupRequestResponse(transactionId.getValue(), true, 0);
+        mMockLooper.dispatchAll();
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<WifiAwareNetworkSpecifier,
+            WifiAwareDataPathStateManager.AwareNetworkRequestInformation> getNetworkRequestsCache()
+            throws Exception {
+        Field cacheField = WifiAwareDataPathStateManager.class.getDeclaredField(
+                "mNetworkRequestsCache");
+        cacheField.setAccessible(true);
+        return (Map<WifiAwareNetworkSpecifier,
+                WifiAwareDataPathStateManager.AwareNetworkRequestInformation>)
+                cacheField.get(mDut.mDataPathMgr);
+    }
+
+    /**
+     * Steps (0)-(2) shared by the accept-any consecutive-NDP tests: initialize, register an
+     * accept-any responder request and bring NDP #1 up (agent #1 created).
+     */
+    private AcceptAnyTestContext setUpAcceptAnyRequestWithFirstNdp(int ndpId1) throws Exception {
+        final int clientId = 123;
+        final int requestorId = 1341234;
+        AcceptAnyTestContext ctx = new AcceptAnyTestContext();
+        ctx.mAgentCaptor = ArgumentCaptor.forClass(WifiAwareNetworkAgent.class);
+        ctx.mTransactionId = ArgumentCaptor.forClass(Short.class);
+        ctx.mInOrder = inOrder(mMockNative, mMockCallback, mMockSessionCallback,
+                mMockNetdWrapper, mMockCm);
+        InOrder inOrderM = inOrder(mAwareMetricsMock);
+
+        // (0) init + (1) accept-any request
+        ctx.mRes = initDataPathEndPoint(true, clientId, ACCEPT_ANY_PUB_SUB_ID, requestorId,
+                ACCEPT_ANY_PEER_DISCOVERY_MAC, ctx.mInOrder, inOrderM, true);
+        ctx.mNr = getSessionNetworkRequest(clientId, ctx.mRes.mSessionId, null, null, null,
+                true, 0);
+        Message reqNetworkMsg = Message.obtain();
+        reqNetworkMsg.what = NetworkProvider.CMD_REQUEST_NETWORK;
+        reqNetworkMsg.obj = ctx.mNr;
+        reqNetworkMsg.arg1 = 0;
+        ctx.mRes.mMessenger.send(reqNetworkMsg);
+        mMockLooper.dispatchAll();
+
+        // (2) NDP #1 up -> agent #1 (+ config handshake)
+        acceptAnyNdpUp(ctx.mInOrder, ctx.mTransactionId, ACCEPT_ANY_PUB_SUB_ID,
+                ACCEPT_ANY_PEER_DISCOVERY_MAC, ndpId1, ACCEPT_ANY_PEER_DATA_PATH_MAC_1);
+        verify(mMockNetdWrapper).setInterfaceUp(anyString());
+        verify(mMockNetworkInterface).setConnected(ctx.mAgentCaptor.capture());
+        ctx.mAgent1 = ctx.mAgentCaptor.getValue();
+        assertEquals(1, mDut.mDataPathMgr.getNumOfNdps());
+        return ctx;
+    }
+
+    private void sendCancelRequest(AcceptAnyTestContext ctx) throws Exception {
+        Message endNetworkMsg = Message.obtain();
+        endNetworkMsg.what = NetworkFactory.CMD_CANCEL_REQUEST;
+        endNetworkMsg.obj = ctx.mNr;
+        ctx.mRes.mMessenger.send(endNetworkMsg);
+        mMockLooper.dispatchAll();
+    }
+
+    /**
+     * Validate that an accept-any responder request can host consecutive (non-overlapping) NDPs:
+     * when the last NDP ends the stale agent is detached and the request waits for the next
+     * request; the next NDP builds a new agent carrying the new peer's IPv6 address; and the
+     * stale agent's asynchronous onNetworkUnwanted() - delivered only AFTER the new NDP is up -
+     * neither ends the new NDP nor terminates the request. Regression test for b/565550810.
+     */
+    @Test
+    public void testAcceptAnyResponderConsecutiveNdps_recreatesNetworkAgent() throws Exception {
+        final byte pubSubId = ACCEPT_ANY_PUB_SUB_ID;
+        final byte[] peerDiscoveryMac = ACCEPT_ANY_PEER_DISCOVERY_MAC;
+        final int ndpId1 = 2;
+        final int ndpId2 = 3;
+        final int ndpId3 = 4;
+        ArgumentCaptor<byte[]> netlinkMsg = ArgumentCaptor.forClass(byte[].class);
+
+        // (0)-(2) init, accept-any request, NDP #1 up -> agent #1
+        AcceptAnyTestContext ctx = setUpAcceptAnyRequestWithFirstNdp(ndpId1);
+        InOrder inOrder = ctx.mInOrder;
+        ArgumentCaptor<Short> transactionId = ctx.mTransactionId;
+        WifiAwareNetworkAgent agent1 = ctx.mAgent1;
+
+        // (3) NDP #1 ended by peer: request kept, agent #1 detached, WifiLock released
+        mDut.onDataPathEndNotification(ndpId1);
+        answerNdpCountReconfig(inOrder, transactionId);
+        assertEquals(0, mDut.mDataPathMgr.getNumOfNdps());
+        verify(mMockNetdWrapper, never()).setInterfaceDown(anyString());
+        verify(mMockCm, never()).declareNetworkRequestUnfulfillable(any());
+        // RTM_NEWNEIGH (NDP #1 validation) then RTM_DELNEIGH (NDP #1 end)
+        ExtendedMockito.verify(() -> NetlinkUtils.sendOneShotKernelMessage(eq(NETLINK_ROUTE),
+                netlinkMsg.capture()), times(2));
+        assertEquals(NetlinkConstants.RTM_DELNEIGH, ByteBuffer.wrap(netlinkMsg.getValue())
+                .order(ByteOrder.nativeOrder()).getShort(4));   // nlmsghdr.nlmsg_type
+
+        // (4) NDP #2 (different peer data MAC) accepted on the same NDI -> NEW agent #2
+        acceptAnyNdpUp(inOrder, transactionId, pubSubId, peerDiscoveryMac, ndpId2,
+                ACCEPT_ANY_PEER_DATA_PATH_MAC_2);
+        verify(mMockNetdWrapper, times(2)).setInterfaceUp(anyString());
+        verify(mMockNetworkInterface, times(2)).setConnected(ctx.mAgentCaptor.capture());
+        WifiAwareNetworkAgent agent2 = ctx.mAgentCaptor.getValue();
+        assertNotSame(agent1, agent2);
+        WifiAwareNetworkInfo netInfo =
+                (WifiAwareNetworkInfo) agent2.mDataPathCapabilities.getTransportInfo();
+        assertArrayEquals(MacAddress.fromBytes(ACCEPT_ANY_PEER_DATA_PATH_MAC_2)
+                .getLinkLocalIpv6FromEui48Mac().getAddress(),
+                netInfo.getPeerIpv6Addr().getAddress());
+        assertEquals(1, mDut.mDataPathMgr.getNumOfNdps());
+
+        // (5) RACE: agent #1's asynchronous onNetworkUnwanted() arrives only now (after NDP #2
+        // and agent #2 are up). It must be ignored: no endDataPath(ndpId2), request not
+        // terminated, and a third inbound request is still accepted.
+        agent1.onNetworkUnwanted();
+        mMockLooper.dispatchAll();
+        verify(mMockNative, never()).endDataPath(anyShort(), eq(ndpId2));
+        assertEquals(1, mDut.mDataPathMgr.getNumOfNdps());
+        acceptAnyNdpRequestAndRespond(inOrder, transactionId, pubSubId, peerDiscoveryMac, ndpId3);
+
+        // (6) normal teardown through the CURRENT agent ends both remaining NDPs
+        Message endNetworkMsg = Message.obtain();
+        endNetworkMsg.what = NetworkFactory.CMD_CANCEL_REQUEST;
+        endNetworkMsg.obj = ctx.mNr;
+        ctx.mRes.mMessenger.send(endNetworkMsg);
+        agent2.onNetworkUnwanted();
+        for (int ndpId : new int[] {ndpId2, ndpId3}) {
+            mDut.onDataPathEndNotification(ndpId);
+            mMockLooper.dispatchAll();
+            inOrder.verify(mMockNative).endDataPath(transactionId.capture(), eq(ndpId));
+            mDut.onEndDataPathResponse(transactionId.getValue(), true, 0);
+        }
+        mMockLooper.dispatchAll();
+        verify(mMockNetdWrapper).setInterfaceDown(anyString());
+    }
+
+    /** Post-reset NDP failure modes exercised by the Test 2 variants (b/565550810). */
+    private static final int POST_RESET_NDP_CONFIRM_REJECT = 0;
+    private static final int POST_RESET_NDP_CONFIRM_TIMEOUT = 1;
+    private static final int POST_RESET_NO_NDP = 2;
+
+    /**
+     * Test 2 body: after the accept-any request was reset (last NDP ended), an app release of the
+     * agent-less, NDP-less request must bring the NDI down and drop the cache entry, and the
+     * stale agent #1's late onNetworkUnwanted() must not end any NDP.
+     */
+    private void runAcceptAnyReleaseAfterResetTest(int variant) throws Exception {
+        final int ndpId1 = 2;
+        final int ndpId2 = 3;
+
+        // (1) Test 1 steps (0)-(3): request reset, STATE_RESPONDER_WAIT_FOR_REQUEST
+        AcceptAnyTestContext ctx = setUpAcceptAnyRequestWithFirstNdp(ndpId1);
+        mDut.onDataPathEndNotification(ndpId1);
+        answerNdpCountReconfig(ctx.mInOrder, ctx.mTransactionId);
+
+        if (variant == POST_RESET_NDP_CONFIRM_REJECT) {
+            // (2) NDP #2 request + respond -> IN_SETUP
+            acceptAnyNdpRequestAndRespond(ctx.mInOrder, ctx.mTransactionId,
+                    ACCEPT_ANY_PUB_SUB_ID, ACCEPT_ANY_PEER_DISCOVERY_MAC, ndpId2);
+            // (3) confirm reject: no reconfigure() on reject, so only dispatch (R2-1)
+            mDut.onDataPathConfirmNotification(ndpId2, ACCEPT_ANY_PEER_DATA_PATH_MAC_2, false,
+                    NanStatusCode.INTERNAL_FAILURE, null, null);
+            mMockLooper.dispatchAll();
+            verify(mMockNative, never()).endDataPath(anyShort(), eq(ndpId2));
+        } else if (variant == POST_RESET_NDP_CONFIRM_TIMEOUT) {
+            // (2) NDP #2 request + respond -> IN_SETUP
+            acceptAnyNdpRequestAndRespond(ctx.mInOrder, ctx.mTransactionId,
+                    ACCEPT_ANY_PUB_SUB_ID, ACCEPT_ANY_PEER_DISCOVERY_MAC, ndpId2);
+            // (3b) confirm timeout -> endDataPath(ndpId2) + config handshake
+            assertTrue(mAlarmManager.dispatch(
+                    WifiAwareStateManager.HAL_DATA_PATH_CONFIRM_TIMEOUT_TAG));
+            mMockLooper.dispatchAll();
+            ctx.mInOrder.verify(mMockNative).endDataPath(ctx.mTransactionId.capture(),
+                    eq(ndpId2));
+            mDut.onDataPathEndNotification(ndpId2);
+            mDut.onEndDataPathResponse(ctx.mTransactionId.getValue(), true, 0);
+            answerNdpCountReconfig(ctx.mInOrder, ctx.mTransactionId);
+        }
+        // POST_RESET_NO_NDP (2c): release right after the reset.
+
+        // (4) app releases the request
+        sendCancelRequest(ctx);
+
+        // (5) NDI brought down and request removed from the cache
+        verify(mMockNetdWrapper).setInterfaceDown(eq(sAwareInterfacePrefix + "0"));
+        assertTrue(getNetworkRequestsCache().isEmpty());
+
+        // (6) stale agent #1's late callback ends nothing
+        ctx.mAgent1.onNetworkUnwanted();
+        mMockLooper.dispatchAll();
+        verify(mMockNative, times(variant == POST_RESET_NDP_CONFIRM_TIMEOUT ? 1 : 0))
+                .endDataPath(anyShort(), eq(ndpId2));
+    }
+
+    /**
+     * Validate that releasing an accept-any request whose post-reset NDP was rejected at confirm
+     * (request left IN_SETUP with no agent, no NDP, NDI up) tears down the NDI. b/565550810.
+     */
+    @Test
+    public void testAcceptAnyResponderReleaseAfterFailedNdpPostReset_tearsDownInterface()
+            throws Exception {
+        runAcceptAnyReleaseAfterResetTest(POST_RESET_NDP_CONFIRM_REJECT);
+    }
+
+    /**
+     * Test 2 variant 2b: post-reset NDP times out waiting for confirm, then the app releases.
+     */
+    @Test
+    public void testAcceptAnyResponderReleaseAfterTimedOutNdpPostReset_tearsDownInterface()
+            throws Exception {
+        runAcceptAnyReleaseAfterResetTest(POST_RESET_NDP_CONFIRM_TIMEOUT);
+    }
+
+    /**
+     * Test 2 variant 2c: the app releases right after the reset (no further NDP).
+     */
+    @Test
+    public void testAcceptAnyResponderReleaseRightAfterReset_tearsDownInterface()
+            throws Exception {
+        runAcceptAnyReleaseAfterResetTest(POST_RESET_NO_NDP);
+    }
+
+    /**
+     * Validate the release race (review BLOCKING #1): the app releases the accept-any request
+     * while agent #1 exists (deferred to onNetworkUnwanted), and the peer ends the last NDP
+     * before onNetworkUnwanted() runs. The request must be fully torn down (not reset and
+     * orphaned), and a later inbound NDP request must be rejected. b/565550810.
+     */
+    @Test
+    public void testAcceptAnyResponderReleaseBeforeUnwanted_lastNdpEnds_fullTeardown()
+            throws Exception {
+        final int ndpId1 = 2;
+        final int ndpId2 = 3;
+
+        // (1) Test 1 steps (0)-(2): NDP #1 up with agent #1
+        AcceptAnyTestContext ctx = setUpAcceptAnyRequestWithFirstNdp(ndpId1);
+
+        // (2) app releases while the agent exists: defer branch, nothing ended yet
+        sendCancelRequest(ctx);
+        verify(mMockNative, never()).endDataPath(anyShort(), anyInt());
+
+        // (3) peer ends NDP #1 BEFORE agent #1's onNetworkUnwanted()
+        mDut.onDataPathEndNotification(ndpId1);
+        answerNdpCountReconfig(ctx.mInOrder, ctx.mTransactionId);
+
+        // (4) full teardown
+        verify(mMockNetdWrapper).setInterfaceDown(eq(sAwareInterfacePrefix + "0"));
+        assertTrue(getNetworkRequestsCache().isEmpty());
+
+        // (5) genuine late callback: harmless on the detached request
+        ctx.mAgent1.onNetworkUnwanted();
+        mMockLooper.dispatchAll();
+        verify(mMockNative, never()).endDataPath(anyShort(), anyInt());
+
+        // (6) the request is not orphaned: a new inbound NDP request is rejected
+        mDut.onDataPathRequestNotification(ACCEPT_ANY_PUB_SUB_ID, ACCEPT_ANY_PEER_DISCOVERY_MAC,
+                ndpId2, null);
+        mMockLooper.dispatchAll();
+        verify(mMockNative, never()).respondToDataPathRequest(anyShort(), eq(true), eq(ndpId2),
+                any(), any(), anyBoolean(), any(), any(), anyByte(), anyBoolean());
+    }
+
+    /**
+     * Validate the overlap gap (review item 4): NDP A is CONFIRMED and NDP B is in setup when A
+     * ends. The agent must be detached without overwriting the IN_SETUP state, and B's confirm
+     * must create a NEW agent carrying B's peer information. b/565550810.
+     */
+    @Test
+    public void testAcceptAnyResponderOverlappingNdp_lastConfirmedEnds_recreatesAgentOnNextConfirm()
+            throws Exception {
+        final int ndpIdA = 2;
+        final int ndpIdB = 3;
+
+        // (1) Test 1 steps (0)-(2): NDP A confirmed with agent #1
+        AcceptAnyTestContext ctx = setUpAcceptAnyRequestWithFirstNdp(ndpIdA);
+
+        // (2) NDP B request + respond, not confirmed (WAIT_FOR_CONFIRM)
+        acceptAnyNdpRequestAndRespond(ctx.mInOrder, ctx.mTransactionId, ACCEPT_ANY_PUB_SUB_ID,
+                ACCEPT_ANY_PEER_DISCOVERY_MAC, ndpIdB);
+
+        // (3) NDP A ends
+        mDut.onDataPathEndNotification(ndpIdA);
+        answerNdpCountReconfig(ctx.mInOrder, ctx.mTransactionId);
+
+        // (4) request kept, B still counted, state still IN_SETUP
+        verify(mMockNetdWrapper, never()).setInterfaceDown(anyString());
+        assertEquals(1, mDut.mDataPathMgr.getNumOfNdps());
+        Map<WifiAwareNetworkSpecifier, WifiAwareDataPathStateManager.AwareNetworkRequestInformation>
+                cache = getNetworkRequestsCache();
+        assertEquals(1, cache.size());
+        assertEquals(WifiAwareDataPathStateManager.AwareNetworkRequestInformation.STATE_IN_SETUP,
+                cache.values().iterator().next().state);
+
+        // (5) B confirms
+        mDut.onDataPathConfirmNotification(ndpIdB, ACCEPT_ANY_PEER_DATA_PATH_MAC_2, true, 0, null,
+                null);
+        answerNdpCountReconfig(ctx.mInOrder, ctx.mTransactionId);
+
+        // (6) a NEW agent #2 carrying B's link-local IPv6
+        verify(mMockNetworkInterface, times(2)).setConnected(ctx.mAgentCaptor.capture());
+        WifiAwareNetworkAgent agent2 = ctx.mAgentCaptor.getValue();
+        assertNotSame(ctx.mAgent1, agent2);
+        WifiAwareNetworkInfo netInfo =
+                (WifiAwareNetworkInfo) agent2.mDataPathCapabilities.getTransportInfo();
+        assertArrayEquals(MacAddress.fromBytes(ACCEPT_ANY_PEER_DATA_PATH_MAC_2)
+                .getLinkLocalIpv6FromEui48Mac().getAddress(),
+                netInfo.getPeerIpv6Addr().getAddress());
+
+        // (7) stale agent #1's late callback does not end B
+        ctx.mAgent1.onNetworkUnwanted();
+        mMockLooper.dispatchAll();
+        verify(mMockNative, never()).endDataPath(anyShort(), eq(ndpIdB));
     }
 
     /**

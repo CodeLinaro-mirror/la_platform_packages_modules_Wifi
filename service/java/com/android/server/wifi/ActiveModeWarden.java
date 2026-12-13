@@ -1376,12 +1376,30 @@ public class ActiveModeWarden {
      * @param config {@link SoftApModeConfiguration}
      */
     private void stopLohsModeManagers(SoftApModeConfiguration config) {
-        Log.d(TAG, "Shutting down LOHS with type: " + config.getLohsType());
-        for (SoftApManager softApManager : mSoftApManagers) {
-            if (softApManager.getRole() == getRoleForSoftApIpMode(WifiManager.IFACE_IP_MODE_LOCAL_ONLY)
-                    && config.getLohsType() ==
-                        softApManager.getSoftApModeConfiguration().getLohsType()) {
-                softApManager.stop();
+        if (config == null) {
+            // No LOHS config (e.g. 1. the pid that startLocalOnlyHotspot(xxx) was killed
+            // or exit unexpectly. 2. start secondary LOHS while there is no dual wifi chip.
+            // secondary LOHS start on wlan2 while it suppose to be swlan4.
+            // both case 1. and case 2. will cause updateInterfaceIpState(x) find
+            // mLocalOnlyHotspotRequests is empty and mActiveConfig was null.
+            // when config is null, Stop every LOHS SoftApManager
+            // regardless of Lohs type instead of dereferencing a null config.
+            Log.d(TAG, "Shutting down all LOHS: no config provided");
+            for (SoftApManager softApManager : mSoftApManagers) {
+                if (softApManager.getRole()
+                        == getRoleForSoftApIpMode(WifiManager.IFACE_IP_MODE_LOCAL_ONLY)) {
+                    softApManager.stop();
+                }
+            }
+            return;
+        } else {
+            Log.d(TAG, "Shutting down LOHS with type: " + config.getLohsType());
+            for (SoftApManager softApManager : mSoftApManagers) {
+                if (softApManager.getRole() == getRoleForSoftApIpMode(WifiManager.IFACE_IP_MODE_LOCAL_ONLY)
+                        && config.getLohsType() ==
+                            softApManager.getSoftApModeConfiguration().getLohsType()) {
+                    softApManager.stop();
+                }
             }
         }
     }

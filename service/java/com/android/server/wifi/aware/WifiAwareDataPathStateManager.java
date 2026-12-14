@@ -24,6 +24,7 @@ import static com.android.net.module.util.netlink.StructNlMsgHdr.NLM_F_CREATE;
 import static com.android.net.module.util.netlink.StructNlMsgHdr.NLM_F_REPLACE;
 import static com.android.net.module.util.netlink.StructNlMsgHdr.NLM_F_REQUEST;
 
+import android.annotation.NonNull;
 import android.content.Context;
 import android.net.ConnectivityManager;
 import android.net.IpPrefix;
@@ -641,6 +642,7 @@ public class WifiAwareDataPathStateManager {
                 try {
                     mNetdWrapper.setInterfaceUp(nnri.interfaceName);
                     mNetdWrapper.enableIpv6(nnri.interfaceName);
+                    nnri.ndiConfigured = true;
                 } catch (Exception e) { // NwService throws runtime exceptions for errors
                     Log.e(TAG, "onDataPathConfirm: ACCEPT nnri=" + nnri
                                 + ": can't configure network - "
@@ -741,6 +743,28 @@ public class WifiAwareDataPathStateManager {
         return bytes;
     }
 
+    /**
+     * Create the Netlink command to delete a neighbor from the routing table.
+     */
+    @VisibleForTesting
+    public static byte[] createDeleteNeighborRtNetlinkNeighborMessage(int ifIndex,
+            Inet6Address ip) {
+        short flags = NLM_F_REQUEST | NLM_F_ACK;
+        final RtNetlinkNeighborMessage msg = new RtNetlinkNeighborMessage.Builder()
+                .setNlMsgType(NetlinkConstants.RTM_DELNEIGH)
+                .setNlMsgFlags(flags)
+                .setNlMsgSeq(1)
+                .setIfIndex(ifIndex)
+                .setDestination(ip)
+                .build();
+
+        final byte[] bytes = new byte[msg.getHeader().nlmsg_len];
+        final ByteBuffer byteBuffer = ByteBuffer.wrap(bytes);
+        byteBuffer.order(ByteOrder.nativeOrder());
+        msg.pack(byteBuffer);
+        return bytes;
+    }
+
     private void handleAddressValidation(AwareNetworkRequestInformation nnri, NdpInfo ndpInfo,
             boolean isOutOfBand, byte[] mac) {
         final NetworkCapabilities.Builder ncBuilder = new NetworkCapabilities.Builder(
@@ -828,6 +852,77 @@ public class WifiAwareDataPathStateManager {
     }
 
     /**
+     * Reset an accept-any responder request (still requested by the app) after its last
+     * CONFIRMED NDP ended: detach the network agent so the next NDP to confirm creates a fresh
+     * agent with the new peer's {@link WifiAwareNetworkInfo}, and drop the departed peer's
+     * neighbor entry. If no NDP is left, wait for the next data-path request on the same NDI;
+     * if an NDP is still in setup, keep the current state so its confirm proceeds normally.
+     */
+    private void resetAcceptAnyRequestAfterLastConfirmedNdpEnded(
+            @NonNull AwareNetworkRequestInformation nnri, @NonNull NdpInfo endedNdpInfo) {
+        if (mVerboseLoggingEnabled) {
+            Log.v(TAG, "resetAcceptAnyRequestAfterLastConfirmedNdpEnded: nnri=" + nnri);
+        }
+        removePeerIpv6Neighbor(nnri, endedNdpInfo);
+        if (nnri.networkAgent != null) {
+            WifiAwareNetworkAgent staleAgent = nnri.networkAgent;
+            // Detach before unregistering: the asynchronous onNetworkUnwanted() triggered by
+            // unregister() must recognize itself as stale and must not terminate the request.
+            nnri.networkAgent = null;
+            staleAgent.reconfigureAgentAsDisconnected();
+        }
+        if (nnri.ndpInfos.size() == 0) {
+            nnri.state = AwareNetworkRequestInformation.STATE_RESPONDER_WAIT_FOR_REQUEST;
+        }
+        // Note: no tickleConnectivityIfWaiting() - the request stays cached, nothing waits on
+        // this specifier's termination.
+    }
+
+    /** Whether any NDP of the request is in NdpInfo.STATE_CONFIRMED. */
+    private static boolean hasConfirmedNdp(@NonNull AwareNetworkRequestInformation nnri) {
+        for (int i = 0; i < nnri.ndpInfos.size(); i++) {
+            if (nnri.ndpInfos.valueAt(i).state == NdpInfo.STATE_CONFIRMED) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Remove the PERMANENT IPv6 neighbor entry installed by handleAddressValidation() for an
+     * ended NDP, unless another NDP on the same interface still uses that peer address.
+     */
+    private void removePeerIpv6Neighbor(@NonNull AwareNetworkRequestInformation nnri,
+            @NonNull NdpInfo endedNdpInfo) {
+        if (endedNdpInfo.state != NdpInfo.STATE_CONFIRMED || endedNdpInfo.peerIpv6 == null
+                || TextUtils.isEmpty(nnri.interfaceName)) {
+            return;
+        }
+        for (AwareNetworkRequestInformation lnri : mNetworkRequestsCache.values()) {
+            if (!nnri.interfaceName.equals(lnri.interfaceName)) continue;
+            for (int i = 0; i < lnri.ndpInfos.size(); i++) {
+                if (endedNdpInfo.peerIpv6.equals(lnri.ndpInfos.valueAt(i).peerIpv6)) {
+                    return;
+                }
+            }
+        }
+        int index = 0;
+        try {
+            NetworkInterface ni = NetworkInterface.getByName(nnri.interfaceName);
+            index = ni == null ? 0 : ni.getIndex();
+        } catch (SocketException e) {
+            Log.w(TAG, "removePeerIpv6Neighbor: can't get network interface - " + e);
+        }
+        byte[] msg = createDeleteNeighborRtNetlinkNeighborMessage(index, endedNdpInfo.peerIpv6);
+        try {
+            NetlinkUtils.sendOneShotKernelMessage(NETLINK_ROUTE, msg);
+        } catch (ErrnoException e) {
+            // ENOENT is expected if address validation never completed for this NDP.
+            Log.w(TAG, "Delete IPv6 neighbor failed: " + e);
+        }
+    }
+
+    /**
      * Notification (unsolicited/asynchronous) from the firmware that the specified data-path has
      * been terminated.
      *
@@ -857,6 +952,23 @@ public class WifiAwareDataPathStateManager {
         }
         if (nnri.specifiedPeerDiscoveryMac == null
                 && nnri.state != AwareNetworkRequestInformation.STATE_TERMINATING) {
+            if (nnri.equivalentRequests.isEmpty()) {
+                // The app already released the request while an agent existed
+                // (releaseNetworkFor deferred to onNetworkUnwanted, which may not have run
+                // yet). Never resurrect it: tear down once no NDP is left; otherwise the
+                // still-attached agent's pending onNetworkUnwanted() ends the remaining NDPs.
+                if (nnri.ndpInfos.size() == 0) {
+                    removePeerIpv6Neighbor(nnri, ndpInfo);
+                    tearDownInterfaceIfPossible(nnri);
+                    mNetworkRequestsCache.remove(nnriE.getKey());
+                    mNetworkFactory.tickleConnectivityIfWaiting();
+                }
+            } else if (!hasConfirmedNdp(nnri)) {
+                // Accept-any request still wanted by the app: keep it (and its NDI) to host
+                // further NDPs, but detach the stale agent once no CONFIRMED NDP is left so
+                // the next NDP is published with fresh peer information.
+                resetAcceptAnyRequestAfterLastConfirmedNdpEnded(nnri, ndpInfo);
+            }
             return;
         }
         if (nnri.ndpInfos.size() == 0) {
@@ -1134,6 +1246,10 @@ public class WifiAwareDataPathStateManager {
                             + ": agent already created - deferring ending data-path to agent"
                             + ".unwanted()");
                 }
+                // Record the release so a reset in onDataPathEnd() racing ahead of the
+                // agent's onNetworkUnwanted() cannot resurrect a released request. Safe: the
+                // agent is not updated (see removeSupportForRequest()).
+                nnri.removeSupportForRequest(networkRequest);
                 return;
             }
 
@@ -1157,6 +1273,15 @@ public class WifiAwareDataPathStateManager {
                     }
                     nnri.state = AwareNetworkRequestInformation.STATE_TERMINATING;
                 } else {
+                    if (nnri.specifiedPeerDiscoveryMac == null
+                            && nnri.networkAgent == null   // implied by this branch; explicit
+                            && nnri.ndpInfos.size() == 0   // implied by this branch; explicit
+                            && !TextUtils.isEmpty(nnri.interfaceName)
+                            && nnri.ndiConfigured) {
+                        // Accept-any request with its NDI still up and no agent / NDP left to
+                        // own it (after a reset, or after a failed post-reset NDP in IN_SETUP).
+                        tearDownInterfaceIfPossible(nnri);
+                    }
                     mNetworkRequestsCache.remove(networkSpecifier);
                 }
             } else {
@@ -1198,6 +1323,16 @@ public class WifiAwareDataPathStateManager {
             if (mVerboseLoggingEnabled) {
                 Log.v(TAG, "WifiAwareNetworkAgent.unwanted: request=" + mAwareNetworkRequestInfo);
             }
+            if (mAwareNetworkRequestInfo.networkAgent != this) {
+                // This agent was detached from its (still active) accept-any request after the
+                // last CONFIRMED NDP ended; the callback is the asynchronous result of
+                // unregister() and must not end NDPs owned by the request or a newer agent.
+                // MUST stay the first statement (ordering contract with b/556771195).
+                if (mVerboseLoggingEnabled) {
+                    Log.v(TAG, "WifiAwareNetworkAgent.unwanted: stale agent - ignoring");
+                }
+                return;
+            }
             for (int index = 0; index < mAwareNetworkRequestInfo.ndpInfos.size(); index++) {
                 mMgr.endDataPath(mAwareNetworkRequestInfo.ndpInfos.keyAt(index));
             }
@@ -1235,6 +1370,7 @@ public class WifiAwareDataPathStateManager {
                     Log.e(TAG, "tearDownInterfaceIfPossible: nnri=" + nnri
                             + ": can't bring interface down - " + e);
                 }
+                nnri.ndiConfigured = false;
             }
         }
 
@@ -1405,6 +1541,9 @@ public class WifiAwareDataPathStateManager {
         public int uid;
         public String packageName;
         public String interfaceName;
+        // True once the NDI was brought up for this request (setInterfaceUp succeeded). Only
+        // cleared when the NDI is brought down for it in tearDownInterfaceIfPossible().
+        public boolean ndiConfigured = false;
         public int pubSubId = 0;
         public int specifiedPeerInstanceId = 0;
         public byte[] specifiedPeerDiscoveryMac = null;
@@ -1638,7 +1777,8 @@ public class WifiAwareDataPathStateManager {
             sb.append("state=").append(state).append(", ns=").append(networkSpecifier)
                     .append(", uid=").append(uid)
                     .append(", packageName=").append(packageName)
-                    .append(", interfaceName=").append(interfaceName).append(
+                    .append(", interfaceName=").append(interfaceName)
+                    .append(", ndiConfigured=").append(ndiConfigured).append(
                     ", pubSubId=").append(pubSubId).append(", specifiedPeerInstanceId=").append(
                     specifiedPeerInstanceId).append(", specifiedPeerDiscoveryMac=").append(
                     specifiedPeerDiscoveryMac == null ? ""
